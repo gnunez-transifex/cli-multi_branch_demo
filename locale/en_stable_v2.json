@@ -1,0 +1,13 @@
+{
+  "app.title": "My Application",
+  "app.welcome": "Welcome to the new platform experience",
+  "nav.home": "Home",
+  "nav.projects": "Projects",
+  "nav.dashboard": "Dashboard",
+  "nav.profile": "My Profile",
+  "button.login": "Log In",
+  "button.signup": "Sign Up",
+  "button.submit": "Submit",
+  "error.generic": "An error occurred. Please try again later.",
+  "status.active": "You are currently active"
+}

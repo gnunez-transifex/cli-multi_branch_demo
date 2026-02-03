@@ -1,0 +1,261 @@
+# Transifex Multi-Branch Sync Pipeline
+# =====================================
+# This GitHub Actions workflow demonstrates automated multi-branch
+# translation management with Transifex CLI.
+#
+# Workflow:
+# - On push to main: Push source strings to main Transifex resource
+# - On push to release/*: Create/update branch-specific resources
+# - On schedule: Pull latest translations for all branches
+# - On release publish: Merge translations back to main
+
+name: Transifex Multi-Branch Sync
+
+on:
+  push:
+    branches:
+      - main
+      - 'release/**'
+      - 'stable-*'
+    paths:
+      - 'locale/**'
+      - '.tx/config'
+
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'locale/**'
+
+  schedule:
+    # Pull translations daily at 2 AM UTC
+    - cron: '0 2 * * *'
+
+  release:
+    types: [published]
+
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to perform'
+        required: true
+        default: 'push'
+        type: choice
+        options:
+          - push
+          - pull
+          - merge
+      branch:
+        description: 'Branch name (leave empty for auto-detect)'
+        required: false
+        default: ''
+
+env:
+  TX_TOKEN: ${{ secrets.TX_TOKEN }}
+  PROJECT_RESOURCE: your-project.your-resource
+
+jobs:
+  # ============================================
+  # JOB 1: Push source strings to Transifex
+  # ============================================
+  push-source:
+    name: Push Source Strings
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'push')
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Transifex CLI
+        run: |
+          curl -o- https://raw.githubusercontent.com/transifex/cli/master/install.sh | bash
+          sudo mv tx /usr/local/bin/
+
+      - name: Verify CLI installation
+        run: tx --version
+
+      - name: Determine branch strategy
+        id: branch
+        run: |
+          CURRENT_BRANCH="${GITHUB_REF#refs/heads/}"
+          echo "current_branch=$CURRENT_BRANCH" >> $GITHUB_OUTPUT
+
+          if [[ "$CURRENT_BRANCH" == "main" ]]; then
+            echo "tx_branch=" >> $GITHUB_OUTPUT
+            echo "is_main=true" >> $GITHUB_OUTPUT
+          else
+            # For release branches, use the branch name
+            SAFE_BRANCH=$(echo "$CURRENT_BRANCH" | sed 's/\//-/g')
+            echo "tx_branch=$SAFE_BRANCH" >> $GITHUB_OUTPUT
+            echo "is_main=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Push to main resource
+        if: steps.branch.outputs.is_main == 'true'
+        run: |
+          echo "📤 Pushing source strings to MAIN resource..."
+          tx push -s --workers 10
+          echo "✅ Source strings pushed to main"
+
+      - name: Push to branch resource
+        if: steps.branch.outputs.is_main == 'false'
+        run: |
+          BRANCH="${{ steps.branch.outputs.tx_branch }}"
+          echo "📤 Pushing source strings to branch: $BRANCH"
+          echo "   This creates resource: ${BRANCH}--cli_test"
+          tx push -s --branch "$BRANCH" --base ''
+          echo "✅ Source strings pushed to branch"
+
+  # ============================================
+  # JOB 2: Pull translations from Transifex
+  # ============================================
+  pull-translations:
+    name: Pull Translations
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'pull')
+
+    strategy:
+      matrix:
+        branch: ['', 'stable-v1', 'stable-v2']  # Empty string = main
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Transifex CLI
+        run: |
+          curl -o- https://raw.githubusercontent.com/transifex/cli/master/install.sh | bash
+          sudo mv tx /usr/local/bin/
+
+      - name: Set branch name
+        id: branch
+        run: |
+          BRANCH="${{ matrix.branch }}"
+          if [ -z "$BRANCH" ]; then
+            echo "branch_name=main" >> $GITHUB_OUTPUT
+            echo "tx_flag=" >> $GITHUB_OUTPUT
+          else
+            echo "branch_name=$BRANCH" >> $GITHUB_OUTPUT
+            echo "tx_flag=--branch $BRANCH" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Pull translations
+        run: |
+          BRANCH_NAME="${{ steps.branch.outputs.branch_name }}"
+          echo "📥 Pulling translations for: $BRANCH_NAME"
+
+          if [ -z "${{ matrix.branch }}" ]; then
+            tx pull -a --minimum-perc 0 --workers 10
+          else
+            tx pull -a --branch "${{ matrix.branch }}" --minimum-perc 0 --workers 10
+          fi
+
+          echo "✅ Translations pulled for $BRANCH_NAME"
+
+      - name: Check for changes
+        id: changes
+        run: |
+          if [ -n "$(git status --porcelain locale/)" ]; then
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+            echo "📝 New translations detected!"
+          else
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+            echo "ℹ️ No new translations"
+          fi
+
+      - name: Commit translation updates
+        if: steps.changes.outputs.has_changes == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          BRANCH_NAME="${{ steps.branch.outputs.branch_name }}"
+          git add locale/
+          git commit -m "chore(i18n): update translations for $BRANCH_NAME
+
+          Automated translation sync from Transifex"
+          git push
+
+  # ============================================
+  # JOB 3: Merge branch translations to main
+  # ============================================
+  merge-translations:
+    name: Merge Branch Translations
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'merge')
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Transifex CLI
+        run: |
+          curl -o- https://raw.githubusercontent.com/transifex/cli/master/install.sh | bash
+          sudo mv tx /usr/local/bin/
+
+      - name: Determine branch to merge
+        id: branch
+        run: |
+          if [ "${{ github.event_name }}" == "release" ]; then
+            # Extract version from release tag (e.g., v1.0.0 -> stable-v1)
+            TAG="${{ github.event.release.tag_name }}"
+            MAJOR_VERSION=$(echo "$TAG" | grep -oP 'v?\K\d+' | head -1)
+            BRANCH="stable-v${MAJOR_VERSION}"
+          else
+            BRANCH="${{ github.event.inputs.branch }}"
+          fi
+          echo "branch=$BRANCH" >> $GITHUB_OUTPUT
+
+      - name: Merge translations
+        if: steps.branch.outputs.branch != ''
+        run: |
+          BRANCH="${{ steps.branch.outputs.branch }}"
+          echo "🔀 Merging translations from $BRANCH to main..."
+          echo "   Using conflict resolution: USE_HEAD (prefer branch translations)"
+
+          tx merge --branch "$BRANCH" --conflict-resolution USE_HEAD $PROJECT_RESOURCE
+
+          echo "✅ Translations merged successfully"
+
+      - name: Summary
+        run: |
+          echo "## Translation Merge Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Branch merged:** ${{ steps.branch.outputs.branch }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Target:** main resource" >> $GITHUB_STEP_SUMMARY
+          echo "- **Conflict resolution:** USE_HEAD" >> $GITHUB_STEP_SUMMARY
+
+  # ============================================
+  # JOB 4: Validate translations (PR check)
+  # ============================================
+  validate-translations:
+    name: Validate Translation Files
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate JSON syntax
+        run: |
+          echo "🔍 Validating translation file syntax..."
+          for file in locale/*.json; do
+            if [ -f "$file" ]; then
+              python3 -m json.tool "$file" > /dev/null 2>&1
+              if [ $? -eq 0 ]; then
+                echo "✅ $file - Valid JSON"
+              else
+                echo "❌ $file - Invalid JSON"
+                exit 1
+              fi
+            fi
+          done
+
+      - name: Check for missing keys
+        run: |
+          echo "🔍 Checking for consistent keys across translations..."
+          SOURCE_KEYS=$(python3 -c "import json; print(sorted(json.load(open('locale/en.json')).keys()))")
+          echo "Source keys: $SOURCE_KEYS"
+          # Additional validation logic can be added here

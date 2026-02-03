@@ -1,0 +1,11 @@
+[main]
+host = https://www.transifex.com
+
+# UPDATE THIS: Replace with your own organization, project, and resource
+# Format: [o:YOUR_ORG:p:YOUR_PROJECT:r:YOUR_RESOURCE]
+[o:your-organization:p:your-project:r:your-resource]
+source_file = locale/en.json
+file_filter = locale/<lang>.json
+source_lang = en
+type = KEYVALUEJSON
+minimum_perc = 0
